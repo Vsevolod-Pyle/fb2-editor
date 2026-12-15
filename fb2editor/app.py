@@ -53,7 +53,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import theme
+from . import shell, theme
 from .dialogs import FB2_FILTER, NewProjectDialog, SaveVersionDialog
 from .editor import STYLES, BookEditor
 from .fb2doc import block_kind, block_path, load_fb2, read_fb2_bytes, save_fb2
@@ -146,7 +146,7 @@ class Sidebar(QFrame):
         self.add_btn.clicked.connect(win.new_project)
         self.open_btn = QToolButton()
         self.open_btn.setToolTip("Открыть книгу FB2 (Ctrl+O)")
-        self.open_btn.clicked.connect(win.open_book)
+        self.open_btn.clicked.connect(lambda: win.open_book())
         head.addWidget(self.open_btn)
         head.addWidget(self.add_btn)
         lay.addLayout(head)
@@ -494,7 +494,9 @@ class FindBar(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self, store: ProjectStore | None = None):
         super().__init__()
-        self.store = store or ProjectStore()
+        self.store = store or shell.store()
+        shell.store(self.store)
+        shell.register("editor", self)
         self.settings = self.store.settings
         self.project: Project | None = None
         self.loaded: dict[str, str | None] = {s: None for s in SIDES}  # side -> version id
@@ -544,6 +546,7 @@ class MainWindow(QMainWindow):
             ed.verticalScrollBar().rangeChanged.connect(lambda _a, _b: self._progress_timer.start())
         self.apply_theme()
         self.apply_view()
+        theme.bus().themeChanged.connect(self._theme_changed)
 
         self._state_timer = QTimer(self)
         self._state_timer.setInterval(15000)
@@ -602,7 +605,9 @@ class MainWindow(QMainWindow):
         ed = lambda name, *args: (lambda *_: getattr(self.active, name)(*args))  # noqa: E731
         add("sidebar", "Проекты", self.toggle_sidebar, ["Ctrl+\\"], True, "Показать/скрыть список проектов")
         add("new", "Новый проект", self.new_project, ["Ctrl+N"])
-        add("open_book", "Открыть книгу…", self.open_book, ["Ctrl+O"],
+        add("reader", "Читалка", lambda: shell.show("reader", self.store), ["Ctrl+R"],
+            tip="Открыть читалку: библиотека книг, закладки и заметки")
+        add("open_book", "Открыть книгу…", lambda: self.open_book(), ["Ctrl+O"],
             tip="Открыть любую книгу FB2 для чтения и правки")
         add("two_books", "Две книги", self.toggle_two_books, ["Ctrl+Shift+2"], True,
             "Две книги рядом (оригинал и перевод) / одна книга")
@@ -695,6 +700,9 @@ class MainWindow(QMainWindow):
         t.setContentsMargins(8, 6, 10, 6)
         t.setSpacing(2)
         t.addWidget(self._tool("sidebar", "menu"))
+        rb = self._tool("reader", "library")
+        rb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        t.addWidget(rb)
         self.project_label = QLabel("")
         self.project_label.setMaximumWidth(220)
         self.project_label.setStyleSheet("font-weight:600; padding: 0 8px;")
@@ -809,10 +817,13 @@ class MainWindow(QMainWindow):
         btn = QPushButton("Открыть книгу…")
         btn.setObjectName("primary")
         btn.setMinimumWidth(150)
-        btn.clicked.connect(self.open_book)
+        btn.clicked.connect(lambda: self.open_book())
         btn2 = QPushButton("Оригинал и перевод…")
         btn2.setMinimumWidth(150)
         btn2.clicked.connect(self.new_project)
+        btn3 = QPushButton("Читалка")
+        btn3.setMinimumWidth(110)
+        btn3.clicked.connect(lambda: shell.show("reader", self.store))
         wl.addWidget(title)
         wl.addSpacing(8)
         wl.addWidget(text)
@@ -822,6 +833,8 @@ class MainWindow(QMainWindow):
         row.addWidget(btn)
         row.addSpacing(8)
         row.addWidget(btn2)
+        row.addSpacing(8)
+        row.addWidget(btn3)
         row.addStretch(1)
         wl.addLayout(row)
         wl.addStretch(3)
@@ -847,7 +860,7 @@ class MainWindow(QMainWindow):
         self._fitting = True
         try:
             b = self._tool_btns
-            text_btns = (self.save_btn, self.version_btn)
+            text_btns = (self.save_btn, self.version_btn, b["reader"])
             steps = [
                 lambda on: [x.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon if on
                                                  else Qt.ToolButtonStyle.ToolButtonIconOnly) for x in text_btns],
@@ -858,6 +871,7 @@ class MainWindow(QMainWindow):
                 lambda on: [b[k].setVisible(on) for k in ("footnote",)],
                 lambda on: [b[k].setVisible(on) for k in ("theme", "numbers", "spell")],
                 lambda on: [b[k].setVisible(on) for k in ("find", "add_note", "undo", "redo")],
+                lambda on: [b[k].setVisible(on) for k in ("dash", "notes_panel", "two_books")],
             ]
             for step in steps:
                 step(True)
@@ -912,6 +926,7 @@ class MainWindow(QMainWindow):
         self.sidebar.add_btn.setIcon(theme.glyph_icon("add", col))
         self.sidebar.open_btn.setIcon(theme.glyph_icon("open", col))
         self.act["two_books"].setIcon(theme.pair_icon(col))
+        self.act["reader"].setIcon(theme.glyph_icon("library", col))
         self.act["add_note"].setIcon(theme.glyph_icon("note", col))
         self.act["dash"].setIcon(theme.text_icon("—", col, serif=False))
         self.act["footnote"].setIcon(theme.text_icon("[1]", col, serif=False, size=40))
@@ -958,6 +973,16 @@ class MainWindow(QMainWindow):
         self.dark = on
         self.settings["theme"] = "dark" if on else "light"
         self.apply_theme()
+        theme.bus().themeChanged.emit(on)
+
+    def _theme_changed(self, dark: bool):
+        """The reader switched the theme."""
+        if dark != self.dark:
+            self.dark = dark
+            self.act["theme"].blockSignals(True)
+            self.act["theme"].setChecked(dark)
+            self.act["theme"].blockSignals(False)
+            self.apply_theme()
 
     def apply_view(self):
         f = QFont(self.font_family)
@@ -1249,9 +1274,10 @@ class MainWindow(QMainWindow):
                 self._remember_dir(path)
         self._open(p)
 
-    def open_book(self):
+    def open_book(self, path: str | None = None):
         """Open any FB2 as a one-book project (or the project made from it earlier)."""
-        path, _ = QFileDialog.getOpenFileName(self, "Открыть книгу", self._start_dir(), FB2_FILTER)
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Открыть книгу", self._start_dir(), FB2_FILTER)
         if not path:
             return
         self._remember_dir(path)
@@ -1807,6 +1833,7 @@ class MainWindow(QMainWindow):
             return
         self.save_state()
         e.accept()
+        shell.closed("editor")
 
 
 def _install_translations(app: QApplication):
@@ -1834,8 +1861,7 @@ def main():
     font.setPointSizeF(10)
     app.setFont(font)
     _install_translations(app)
-    win = MainWindow()
-    win.show()
+    win = shell.start()
     if previous_crash:
         QTimer.singleShot(800, lambda: QMessageBox.information(
             win, APP_NAME,

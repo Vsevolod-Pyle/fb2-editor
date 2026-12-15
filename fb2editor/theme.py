@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QApplication
 
@@ -22,6 +22,7 @@ LIGHT = {
     "selection": "#c9d1fb",
     "danger": "#d64545",
     "dirty": "#e8a23a",
+    "page_bg": "#dfe1e6",
 }
 
 DARK = {
@@ -40,6 +41,7 @@ DARK = {
     "selection": "#3a4380",
     "danger": "#ff6b6b",
     "dirty": "#f0b450",
+    "page_bg": "#0e0f12",
 }
 
 # Glyphs of the Windows icon fonts (Segoe Fluent Icons / Segoe MDL2 Assets)
@@ -66,6 +68,11 @@ GLYPHS = {
     "down": ("", "↓"),
     "note": ("\ue70b", "✎"),
     "notes": ("\ue8fd", "☷"),
+    "left": ("\ue72b", "←"),
+    "right": ("\ue72a", "→"),
+    "fullscreen": ("\ue740", "⛶"),
+    "library": ("\ue8f1", "▤"),
+    "edit": ("\ue70f", "✎"),
 }
 
 _icon_font: str | None = None
@@ -300,6 +307,21 @@ QScrollBar#middleScroll::handle:vertical:hover {{ background: {c['accent']}; }}
 #notePopup {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 10px; }}
 #noteTitle {{ font-weight: 700; color: {c['accent']}; }}
 #noteText {{ color: {c['text']}; }}
+QTextEdit#readerView {{ background: {c['page_bg']}; color: {c['paper_text']}; border: none;
+    selection-background-color: {c['selection']}; selection-color: {c['paper_text']}; }}
+#readerSide {{ background: {c['surface']}; border-right: 1px solid {c['border']}; }}
+QTreeWidget, QListWidget#readerNotes {{ background: transparent; border: none; }}
+QTreeWidget::item {{ padding: 3px 2px; border-radius: 5px; }}
+QTreeWidget::item:hover {{ background: {c['hover']}; }}
+QTreeWidget::item:selected {{ background: {c['accent_soft']}; color: {c['text']}; }}
+QHeaderView::section {{ background: {c['surface']}; color: {c['muted']}; border: none;
+    border-bottom: 1px solid {c['border']}; padding: 5px 8px; }}
+QTabWidget::pane {{ border: none; }}
+QTabBar::tab {{ background: transparent; color: {c['muted']}; padding: 7px 14px; border: none;
+    border-bottom: 2px solid transparent; max-width: 260px; }}
+QTabBar::tab:selected {{ color: {c['text']}; border-bottom: 2px solid {c['accent']}; }}
+QTabBar::tab:hover {{ background: {c['hover']}; }}
+#readerTabs QTabBar {{ background: {c['surface']}; }}
 QSplitter::handle {{ background: {c['border']}; }}
 QSplitter::handle:horizontal {{ width: 1px; }}
 
@@ -322,3 +344,28 @@ QCheckBox::indicator:checked {{ background: {c['accent']}; border-color: {c['acc
 
 
 ICON_SIZE = QSize(20, 20)
+
+
+class _Bus(QObject):
+    """App-wide notifications shared by the editor and the reader windows."""
+
+    themeChanged = Signal(bool)
+
+
+_bus = None
+
+
+def bus() -> _Bus:
+    global _bus
+    if _bus is None:
+        _bus = _Bus()
+    return _bus
+
+
+def apply_app(dark: bool):
+    """Palette and stylesheet of the whole application."""
+    app = QApplication.instance()
+    c = DARK if dark else LIGHT
+    apply_palette(app, c)
+    app.setStyleSheet(stylesheet(c))
+    return c

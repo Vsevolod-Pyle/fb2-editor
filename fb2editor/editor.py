@@ -315,6 +315,12 @@ class BookEditor(QTextEdit):
         m = self.viewportMargins()
         if (m.left(), m.right()) != (w + extra, extra):
             self.setViewportMargins(w + extra, 0, extra, 0)
+        if self.lineWrapMode() == QTextEdit.LineWrapMode.WidgetWidth and \
+                abs(self.document().textWidth() - self.viewport().width()) > 0.5:
+            # Qt re-wraps the text only on its own resize events, not when the margins change
+            modified = self.document().isModified()
+            self.document().setTextWidth(self.viewport().width())
+            self.document().setModified(modified)
         self._place_gutter()
 
     def _place_gutter(self):
