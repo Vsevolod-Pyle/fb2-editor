@@ -43,6 +43,7 @@ P_KIND = _USER + 1
 P_PATH = _USER + 2
 P_ID = _USER + 3
 P_RAW = _USER + 4
+P_ANCHOR = _USER + 5  # number pairing a paragraph with its counterpart in the other book (never saved to FB2)
 C_LINK_TYPE = _USER + 20
 C_CODE = _USER + 21
 C_STYLE = _USER + 22

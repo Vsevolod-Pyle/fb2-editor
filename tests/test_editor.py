@@ -533,3 +533,105 @@ def test_search_paints_only_visible_hits_and_survives_book_switch():
     assert L._find_ranges == []
     L.document().setModified(False)
     w.close()
+
+
+def test_paragraph_binding_survives_inserting_and_deleting_paragraphs():
+    w, p = _window()
+    L, R = w.left.editor, w.right.editor
+    sync = w.sync
+    li, ri = sync.index(L), sync.index(R)
+    assert li.bound and ri.bound and len(li.where) == len(li.content)
+
+    def block_starting(doc, prefix):
+        return next(doc.findBlockByNumber(i) for i in range(doc.blockCount())
+                    if doc.findBlockByNumber(i).text().startswith(prefix))
+
+    # insert a new paragraph in the left book after "Глава 2.5"
+    b = block_starting(L.document(), "Глава 2.5 ")
+    c = QTextCursor(b)
+    c.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+    L.setTextCursor(c)
+    QTest.keyClick(L, Qt.Key.Key_Return)
+    L.insertPlainText("Совсем новый абзац перевода.")
+    # and delete a paragraph further on
+    d = block_starting(L.document(), "Глава 3.2 ")
+    c = QTextCursor(d)
+    c.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+    c.movePosition(QTextCursor.MoveOperation.NextCharacter, QTextCursor.MoveMode.KeepAnchor)
+    c.removeSelectedText()
+
+    # pairing still exact after the edits
+    for prefix in ("Глава 2.6 ", "Глава 3.3 ", "Глава 4.9 "):
+        src = block_starting(L.document(), prefix)
+        dst = R.document().findBlockByNumber(sync.paired_block(L, src.blockNumber()))
+        assert dst.text().split(" ")[1] == prefix.split(" ")[1], (prefix, dst.text()[:20])
+    # the added paragraph is numbered after its neighbour, the numbers of the others stay
+    li = sync.index(L)
+    new_k = li.content.index(block_starting(L.document(), "Совсем новый").blockNumber())
+    anchor_before = li.label(new_k - 1)
+    assert li.label(new_k) == f"{anchor_before}.1"
+    after = block_starting(L.document(), "Глава 2.6 ")
+    ri = sync.index(R)
+    rk = ri.content.index(block_starting(R.document(), "Chapter 2.6 ").blockNumber())
+    assert li.label(li.content.index(after.blockNumber())) == ri.label(rk)
+
+    # save, reopen the project: the anchors come back with the saved version
+    w.quick_save()
+    pid = p.id
+    w.close()
+    w2 = MainWindow(w.store)
+    w2.resize(1300, 800)
+    w2.show()
+    w2.open_project(pid)
+    QTest.qWait(100)
+    L2, R2 = w2.left.editor, w2.right.editor
+    src = block_starting(L2.document(), "Глава 3.3 ")
+    dst = R2.document().findBlockByNumber(w2.sync.paired_block(L2, src.blockNumber()))
+    assert dst.text().startswith("Chapter 3.3 ")
+    li2 = w2.sync.index(L2)
+    assert li2.label(li2.content.index(block_starting(L2.document(), "Совсем новый").blockNumber())).endswith(".1")
+    assert not L2.document().isModified()
+    w2.close()
+
+
+def test_translation_readiness():
+    from fb2editor import readiness
+
+    assert [readiness.color_for(v) for v in (0, 19.9, 20, 39.9, 40, 59.9, 60, 99, 100)] == \
+        ["#e5484d", "#e5484d", "#e8b400", "#e8b400", "#30a46c", "#30a46c", "#12a5a5", "#12a5a5", "#12a5a5"]
+    w, p = _window()
+    L = w.left.editor
+    # automatic: the furthest point reached, it does not drop when scrolling back
+    sb = L.verticalScrollBar()
+    sb.setValue(sb.maximum() // 2)
+    app.processEvents()
+    w.update_progress()
+    half = readiness.percent_of(p)
+    assert 30 < half < 70
+    sb.setValue(0)
+    app.processEvents()
+    w.update_progress()
+    assert readiness.percent_of(p) == half
+    dlg = readiness.ReadinessWindow(w)
+    row = 0
+    bar = dlg.table.cellWidget(row, 1).findChild(readiness.QProgressBar)
+    assert abs(bar.value() / 10 - half) < 0.2
+    ready_box = dlg.table.cellWidget(row, 5).findChild(readiness.QCheckBox)
+    assert not ready_box.isEnabled()  # publishing marks only after 100%
+    # manual mode
+    dlg._set(p, "mode", "manual")
+    dlg._set(p, "manual", 100.0)
+    assert readiness.percent_of(p) == 100.0
+    bar = dlg.table.cellWidget(row, 1).findChild(readiness.QProgressBar)
+    assert readiness.DONE_MARK in bar.format()
+    ready_box = dlg.table.cellWidget(row, 5).findChild(readiness.QCheckBox)
+    assert ready_box.isEnabled()
+    ready_box.setChecked(True)
+    assert readiness.status_text(p) == "Готова к публикации"
+    # stored in the project
+    import json
+
+    data = json.load(open(os.path.join(p.root, "project.json"), encoding="utf-8"))
+    assert data["readiness"]["ready"] is True and data["readiness"]["mode"] == "manual"
+    dlg.close()
+    w.close()

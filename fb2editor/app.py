@@ -8,9 +8,10 @@ from bisect import bisect_right
 import time
 from functools import partial
 
-from PySide6.QtCore import QEvent, QPointF, QLibraryInfo, QLocale, QSize, Qt, QTimer, QTranslator, QUrl
+from PySide6.QtCore import QEvent, QPointF, QRectF, QLibraryInfo, QLocale, QSize, Qt, QTimer, QTranslator, QUrl
 from PySide6.QtGui import (
     QAction,
+    QPainter,
     QCursor,
     QCloseEvent,
     QColor,
@@ -58,6 +59,7 @@ from .dialogs import FB2_FILTER, NewProjectDialog, SaveVersionDialog
 from .editor import STYLES, BookEditor
 from .fb2doc import block_kind, block_path, load_fb2, read_fb2_bytes, save_fb2
 from .projects import SIDES, Project, ProjectStore
+from . import readiness
 from .footnotes import FootnoteDialog, add_footnote
 from .notes import NoteDialog, Notes, NotesPanel
 from .spell import Speller
@@ -108,14 +110,33 @@ class ProjectDelegate(QStyledItemDelegate):
         r = option.rect.adjusted(14, 7, -10, -7)
         name = index.data(Qt.ItemDataRole.DisplayRole)
         sub = index.data(Qt.ItemDataRole.UserRole + 1) or ""
+        pct = index.data(Qt.ItemDataRole.UserRole + 2)
         p.save()
         f = QFont(option.font)
+        chip_w = 0
+        if pct is not None:
+            # readiness chip: coloured by stage, with a mark when proofreading is complete
+            small = QFont(option.font)
+            small.setPointSizeF(max(7.0, small.pointSizeF() - 1.5))
+            small.setWeight(QFont.Weight.DemiBold)
+            p.setFont(small)
+            label = f"{pct:.0f}%" + (" " + readiness.DONE_MARK if pct >= 100 else "")
+            chip_w = p.fontMetrics().horizontalAdvance(label) + 12
+            top = r.adjusted(0, 0, 0, -r.height() // 2)
+            chip = QRectF(top.right() - chip_w, top.center().y() - 8, chip_w, 16)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(readiness.color_for(pct)))
+            p.drawRoundedRect(chip, 8, 8)
+            p.setPen(QColor("white"))
+            p.drawText(chip, Qt.AlignmentFlag.AlignCenter, label)
+            chip_w += 6
         f.setWeight(QFont.Weight.DemiBold)
         p.setFont(f)
         p.setPen(QColor(c["text"]))
         fm = p.fontMetrics()
-        p.drawText(r.adjusted(0, 0, 0, -r.height() // 2), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   fm.elidedText(name, Qt.TextElideMode.ElideRight, r.width()))
+        p.drawText(r.adjusted(0, 0, -chip_w, -r.height() // 2), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   fm.elidedText(name, Qt.TextElideMode.ElideRight, r.width() - chip_w))
         f.setWeight(QFont.Weight.Normal)
         f.setPointSizeF(max(7.0, f.pointSizeF() - 1))
         p.setFont(f)
@@ -167,6 +188,8 @@ class Sidebar(QFrame):
             item = QListWidgetItem(p.name)
             item.setData(Qt.ItemDataRole.UserRole, p.id)
             item.setData(Qt.ItemDataRole.UserRole + 1, f"{sides or 'нет книг'}  ·  {stamp}")
+            live = self.win.project if self.win.project and self.win.project.id == p.id else p
+            item.setData(Qt.ItemDataRole.UserRole + 2, readiness.percent_of(live))
             item.setToolTip(p.name)
             self.list.addItem(item)
             if p.id == current_id:
@@ -354,6 +377,8 @@ class Pane(QFrame):
         menu.addSeparator()
         menu.addAction("Изменить метку…", lambda: win.relabel(side))
         menu.addAction("Удалить выбранную версию…", lambda: win.delete_version(side))
+        menu.addSeparator()
+        menu.addAction("Связать абзацы двух книг заново…", lambda: win.rebind())
         menu.addSeparator()
         menu.addAction("Показать папку с версиями", lambda: win.open_folder(win.project.id if win.project else None))
         self.menu_btn.setMenu(menu)
@@ -605,6 +630,8 @@ class MainWindow(QMainWindow):
         ed = lambda name, *args: (lambda *_: getattr(self.active, name)(*args))  # noqa: E731
         add("sidebar", "Проекты", self.toggle_sidebar, ["Ctrl+\\"], True, "Показать/скрыть список проектов")
         add("new", "Новый проект", self.new_project, ["Ctrl+N"])
+        add("readiness", "Готовность переводов", self.show_readiness, ["Ctrl+Shift+G"],
+            tip="Готовность переводов: сколько вычитано и статус публикации")
         add("reader", "Читалка", lambda: shell.show("reader", self.store), ["Ctrl+R"],
             tip="Открыть читалку: библиотека книг, закладки и заметки")
         add("open_book", "Открыть книгу…", lambda: self.open_book(), ["Ctrl+O"],
@@ -700,6 +727,7 @@ class MainWindow(QMainWindow):
         t.setContentsMargins(8, 6, 10, 6)
         t.setSpacing(2)
         t.addWidget(self._tool("sidebar", "menu"))
+        t.addWidget(self._tool("readiness", "ready"))
         rb = self._tool("reader", "library")
         rb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         t.addWidget(rb)
@@ -871,7 +899,7 @@ class MainWindow(QMainWindow):
                 lambda on: [b[k].setVisible(on) for k in ("footnote",)],
                 lambda on: [b[k].setVisible(on) for k in ("theme", "numbers", "spell")],
                 lambda on: [b[k].setVisible(on) for k in ("find", "add_note", "undo", "redo")],
-                lambda on: [b[k].setVisible(on) for k in ("dash", "notes_panel", "two_books")],
+                lambda on: [b[k].setVisible(on) for k in ("dash", "notes_panel", "two_books", "readiness")],
             ]
             for step in steps:
                 step(True)
@@ -927,6 +955,7 @@ class MainWindow(QMainWindow):
         self.sidebar.open_btn.setIcon(theme.glyph_icon("open", col))
         self.act["two_books"].setIcon(theme.pair_icon(col))
         self.act["reader"].setIcon(theme.glyph_icon("library", col))
+        self.act["readiness"].setIcon(theme.glyph_icon("ready", col))
         self.act["add_note"].setIcon(theme.glyph_icon("note", col))
         self.act["dash"].setIcon(theme.text_icon("—", col, serif=False))
         self.act["footnote"].setIcon(theme.text_icon("[1]", col, serif=False, size=40))
@@ -1070,6 +1099,54 @@ class MainWindow(QMainWindow):
 
 
     # ------------------------------------------------------------------ #
+    #  Paragraph binding of the two books
+    # ------------------------------------------------------------------ #
+    def _ensure_binding(self, force: bool = False):
+        """Pair the paragraphs of both books once, when the pair is first loaded.
+
+        The anchors are kept in the project for the versions they were made for,
+        so later edits (added or removed paragraphs) do not break the pairing.
+        """
+        p = self.project
+        if not p or p.single or self.left.editor.book is None or self.right.editor.book is None:
+            return
+        binding = p.data.get("binding") or {}
+        same = all(binding.get(s, {}).get("vid") == self.loaded.get(s) for s in SIDES)
+        if same and not force:
+            if all(self.sync.set_anchors(self.pane(s).editor, binding[s].get("anchors", [])) for s in SIDES):
+                return
+        n = self.sync.bind()
+        p.data["binding"] = {s: {"vid": self.loaded.get(s), "anchors": self.sync.anchors_of(self.pane(s).editor)}
+                             for s in SIDES}
+        p.save_state()
+        for s in SIDES:
+            self.pane(s).editor.gutter.update()
+        if force:
+            self.statusBar().showMessage(f"Абзацы связаны заново: {n} пар", 5000)
+
+    def show_readiness(self):
+        self.save_state()
+        dlg = getattr(self, "_readiness", None)
+        if dlg is None:
+            dlg = self._readiness = readiness.ReadinessWindow(self)
+        else:
+            dlg.refresh()
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def rebind(self):
+        if not self.project or self.project.single:
+            return
+        if QMessageBox.question(
+                self, APP_NAME,
+                "Связать абзацы двух книг заново по их текущему положению?\n\n"
+                "Нумерация абзацев начнётся сначала. Если в книгах есть несохранённые правки, "
+                "их уже нельзя будет отменить через Ctrl+Z.") != QMessageBox.StandardButton.Yes:
+            return
+        self._ensure_binding(force=True)
+
+    # ------------------------------------------------------------------ #
     #  Typing helpers and footnotes
     # ------------------------------------------------------------------ #
     def insert_text(self, text: str):
@@ -1197,6 +1274,8 @@ class MainWindow(QMainWindow):
                 pos = max(0, pos)
             by_paras = (k + 1) * 100 / total
             by_text = min(100.0, pos * 100 / chars)
+            if self.project is not None:
+                readiness.note_reading(self.project, pane.side, by_text)
             pane.progress.setText(
                 f"¶ {k + 1} / {total} · {by_paras:.1f}%   │   текст {by_text:.1f}%".replace(".", ","))
             pane.progress.updateGeometry()
@@ -1312,6 +1391,8 @@ class MainWindow(QMainWindow):
             return
         self.project.set_single(not on)
         self.apply_mode()
+        if on:
+            self._ensure_binding()
         if on and self.right.editor.book is None:
             self.statusBar().showMessage("Справа можно открыть вторую книгу — оригинал или перевод", 5000)
         elif on:
@@ -1370,6 +1451,7 @@ class MainWindow(QMainWindow):
         if sizes and len(sizes) == 3:
             self.splitter.setSizes(sizes)
         self.apply_mode()
+        self._ensure_binding()
         QTimer.singleShot(30, self._restore_positions)
         self._update_title()
 
@@ -1516,6 +1598,7 @@ class MainWindow(QMainWindow):
             self._load_side(side, v)
         finally:
             QApplication.restoreOverrideCursor()
+        self._ensure_binding()
         QTimer.singleShot(30, lambda: self._restore_anchor(self.pane(side).editor, pos))
         self.statusBar().showMessage(f"Открыта версия: {v.label(self.project.number_of(side, v))}", 4000)
 
@@ -1537,6 +1620,7 @@ class MainWindow(QMainWindow):
         self._remember_dir(path)
         v = self.project.import_file(side, path, data)
         self._load_side(side, v)
+        self._ensure_binding()
         self.sidebar.refresh(self.project.id)
 
     def export_side(self, side: str):
@@ -1576,6 +1660,7 @@ class MainWindow(QMainWindow):
         self.pane(side).editor.document().setModified(False)
         self.project.delete_version(side, vid)
         self._load_side(side, self.project.current(side))
+        self._ensure_binding()
 
     def _serialize(self, side: str) -> bytes | None:
         ed = self.pane(side).editor
@@ -1586,6 +1671,13 @@ class MainWindow(QMainWindow):
             return None
 
     def _after_save(self, side: str, version):
+        binding = self.project.data.get("binding") if self.project else None
+        other = "right" if side == "left" else "left"
+        if binding and binding.get(other, {}).get("vid") == self.loaded.get(other) \
+                and binding.get(side, {}).get("vid") in (self.loaded.get(side), version.id):
+            # the saved file has exactly these paragraphs: keep their anchors for the next start
+            binding[side] = {"vid": version.id, "anchors": self.sync.anchors_of(self.pane(side).editor)}
+            self.project.save_state()
         self.loaded[side] = version.id
         self.pane(side).editor.document().setModified(False)
         self.pane(side).fill_versions(self.project)

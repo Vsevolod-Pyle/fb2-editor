@@ -160,7 +160,8 @@ class Gutter(QWidget):
         if not ed.show_numbers or ed.book is None or ed.sync is None:
             return
         doc = ed.document()
-        content = ed.sync.index(ed).content
+        idx = ed.sync.index(ed)
+        content = idx.content
         if not content:
             return
         f = QFont(self.font())
@@ -192,7 +193,7 @@ class Gutter(QWidget):
                 p.drawEllipse(3, int(top + (line_h - d) / 2), d, d)
             p.setPen(self.current if content[i] == cur else self.fg)
             p.drawText(QRect(0, int(top), self.width() - 8, int(line_h)),
-                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(i + 1))
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, idx.label(i))
             i += 1
 
 
@@ -297,7 +298,7 @@ class BookEditor(QTextEdit):
             return 0
         f = QFont(self.font())
         f.setPointSizeF(max(7.0, self.document().defaultFont().pointSizeF() * 0.62))
-        digits = len(str(max(1, self.document().blockCount())))
+        digits = len(str(max(1, self.document().blockCount()))) + 2  # room for "12.3"
         return QFontMetrics(f).horizontalAdvance("9" * digits) + 22
 
     MAX_COLUMN_CHARS = 80  # wide windows: keep lines readable, centre the text column

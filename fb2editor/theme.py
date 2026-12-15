@@ -73,6 +73,7 @@ GLYPHS = {
     "fullscreen": ("\ue740", "⛶"),
     "library": ("\ue8f1", "▤"),
     "edit": ("\ue70f", "✎"),
+    "ready": ("\ue73e", "✓"),
 }
 
 _icon_font: str | None = None
