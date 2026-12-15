@@ -306,7 +306,8 @@ class BookEditor(QTextEdit):
     def _side_space(self, gutter: int) -> int:
         doc = self.document()
         fm = QFontMetrics(doc.defaultFont())
-        column = fm.averageCharWidth() * self.MAX_COLUMN_CHARS + 2 * doc.documentMargin()
+        chars = getattr(self, "column_chars", None) or self.MAX_COLUMN_CHARS
+        column = fm.averageCharWidth() * chars + 2 * doc.documentMargin()
         avail = self.contentsRect().width() - gutter - self.verticalScrollBar().sizeHint().width()
         return max(0, int((avail - column) / 2))
 

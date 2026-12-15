@@ -14,8 +14,8 @@ import os
 import time
 from bisect import bisect_right
 
-from PySide6.QtCore import QPointF, Qt, QTimer
-from PySide6.QtGui import QAction, QFont, QKeySequence, QTextCursor, QTextDocument
+from PySide6.QtCore import QPointF, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QKeySequence, QPainter, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -80,16 +80,126 @@ def _sep() -> QFrame:
 # --------------------------------------------------------------------------- #
 
 
+class _EdgeHandle(QWidget):
+    """A grip on the left or right edge of the page: drag it to make the page wider or narrower."""
+
+    def __init__(self, view: "ReaderView", side: int):
+        super().__init__(view)
+        self.view = view
+        self.side = side  # -1: left edge, +1: right edge
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
+        self.setToolTip("Потяните, чтобы изменить ширину страницы (шрифт не меняется).\n"
+                        "Двойной щелчок — обычная ширина.")
+        self.setMouseTracking(True)
+        self._press = None
+        self._hover = False
+
+    def enterEvent(self, _e):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, _e):
+        self._hover = False
+        self.update()
+
+    def paintEvent(self, _e):
+        if not (self._hover or self._press is not None):
+            return
+        p = QPainter(self)
+        col = QColor(self.palette().highlight().color())
+        col.setAlpha(140)
+        p.fillRect(self.width() // 2 - 1, 0, 3, self.height(), col)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._press = (e.globalPosition().x(), self.view.column_px())
+            self.update()
+
+    def mouseMoveEvent(self, e):
+        if self._press is None:
+            return
+        x0, px0 = self._press
+        dx = (e.globalPosition().x() - x0) * self.side
+        self.view.set_column_px(px0 + 2 * dx)  # the page stays centred: both edges move
+
+    def mouseReleaseEvent(self, _e):
+        if self._press is not None:
+            self._press = None
+            self.update()
+            self.view.columnChanged.emit(self.view.column_chars)
+
+    def mouseDoubleClickEvent(self, _e):
+        self.view.column_chars = ReaderView.DEFAULT_CHARS
+        self.view._update_gutter_width()
+        self.view.columnChanged.emit(self.view.column_chars)
+
+
 class ReaderView(BookEditor):
     """Read-only book view: a paper column on a grey background."""
 
     MAX_COLUMN_CHARS = 72
+    DEFAULT_CHARS = 72
+    MIN_CHARS, MAX_CHARS = 25, 400
+    columnChanged = Signal(int)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, column_chars: int | None = None):
+        self.column_chars = column_chars or self.DEFAULT_CHARS
+        self._handles = []
         super().__init__("left", parent)
         self.setObjectName("readerView")
         self.show_numbers = False
+        self._handles = [_EdgeHandle(self, -1), _EdgeHandle(self, 1)]
         self._make_read_only()
+        self._place_gutter()
+
+    # -- page width ----------------------------------------------------- #
+    def _char_px(self) -> float:
+        return max(1, QFontMetrics(self.document().defaultFont()).averageCharWidth())
+
+    def column_px(self) -> float:
+        """Width of the text on the page in pixels."""
+        return self._char_px() * self.column_chars
+
+    def set_column_px(self, px: float):
+        chars = int(round(px / self._char_px()))
+        # no wider than the window allows
+        room = self.contentsRect().width() - self.verticalScrollBar().sizeHint().width() \
+            - 2 * self.document().documentMargin()
+        max_chars = max(self.MIN_CHARS, int(room / self._char_px()))
+        chars = max(self.MIN_CHARS, min(self.MAX_CHARS, max_chars, chars))
+        if chars != self.column_chars:
+            keep = self._top_position()
+            self.column_chars = chars
+            self._update_gutter_width()
+            self._restore_top(keep)
+
+    def set_column_chars(self, chars: int):
+        if chars != self.column_chars:
+            keep = self._top_position()
+            self.column_chars = chars
+            self._update_gutter_width()
+            self._restore_top(keep)
+
+    def _top_position(self) -> int:
+        doc = self.document()
+        return max(0, doc.documentLayout().hitTest(
+            QPointF(doc.documentMargin() + 1, self.verticalScrollBar().value() + 2), Qt.HitTestAccuracy.FuzzyHit))
+
+    def _restore_top(self, pos: int):
+        block = self.document().findBlock(pos)
+        rect = self.document().documentLayout().blockBoundingRect(block)
+        self.verticalScrollBar().setValue(int(rect.y()))
+
+    def _place_gutter(self):
+        super()._place_gutter()
+        if not self._handles:
+            return
+        vp = self.viewport().geometry()
+        w = 12
+        self._handles[0].setGeometry(vp.left() - w // 2, vp.top(), w, vp.height())
+        self._handles[1].setGeometry(vp.right() - w // 2 + 1, vp.top(), w, vp.height())
+        for h in self._handles:
+            h.raise_()
 
     def set_paper(self, color: str):
         """The page itself (the viewport) is paper; the margins around it stay grey."""
@@ -190,7 +300,7 @@ class BookTab(QWidget):
         self.side.addTab(notes_box, "Заметки")
         self.split.addWidget(self.side)
 
-        self.view = ReaderView()
+        self.view = ReaderView(column_chars=int(win.rs.get("page_chars", ReaderView.DEFAULT_CHARS)))
         self.view.set_paper((theme.DARK if win.dark else theme.LIGHT)["paper"])
         self.split.addWidget(self.view)
         self.split.setStretchFactor(1, 1)
@@ -208,6 +318,7 @@ class BookTab(QWidget):
 
         v = self.view
         v.zoomRequested.connect(win.change_zoom)
+        v.columnChanged.connect(win.set_page_width)
         v.noteAddRequested.connect(self.add_note)
         v.noteClicked.connect(self.select_note)
         v.noteEditRequested.connect(self.edit_note)
@@ -1071,6 +1182,13 @@ class ReaderWindow(QMainWindow):
             rect = t.view.document().documentLayout().blockBoundingRect(block)
             t.view.verticalScrollBar().setValue(int(rect.y()))
         self._update_zoom_label()
+        self.update_page()
+
+    def set_page_width(self, chars: int):
+        """The page was stretched in one tab: the same width for all books."""
+        self.rs["page_chars"] = chars
+        for t in self.book_tabs():
+            t.view.set_column_chars(chars)
         self.update_page()
 
     def _update_zoom_label(self):

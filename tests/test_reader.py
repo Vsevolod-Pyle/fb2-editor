@@ -201,3 +201,55 @@ def test_two_windows_open_close_theme_and_open_in_editor():
     editor.close()
     assert store.settings["windows"]["editor"] is True  # the last window stays remembered
     shell._windows.clear()
+
+
+def test_stretch_page_width_keeps_font_size():
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtTest import QTest
+
+    tmp = tempfile.mkdtemp()
+    paths = _files(tmp, 2)
+    store, w = _reader(tmp)
+    w.resize(1500, 800)
+    w.add_books(paths)
+    t1 = w.open_book(w.library.books[0]["id"])
+    t2 = w.open_book(w.library.books[1]["id"])
+    QTest.qWait(50)
+    v = t2.view
+    font_before = v.document().defaultFont().pointSizeF()
+    width_before = v.viewport().width()
+    # drag the right edge of the page 100 px to the right
+    handle = v._handles[1]
+    start = handle.mapToGlobal(QPoint(handle.width() // 2, 50))
+
+    def mouse(kind, gpos, button=Qt.MouseButton.LeftButton):
+        local = handle.mapFromGlobal(gpos)
+        ev = QMouseEvent(kind, QPointF(local), QPointF(gpos), button,
+                         button if kind != QMouseEvent.Type.MouseButtonRelease else Qt.MouseButton.NoButton,
+                         Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(handle, ev)
+
+    mouse(QMouseEvent.Type.MouseButtonPress, start)
+    mouse(QMouseEvent.Type.MouseMove, start + QPoint(100, 0))
+    mouse(QMouseEvent.Type.MouseButtonRelease, start + QPoint(100, 0))
+    app.processEvents()
+    assert v.viewport().width() > width_before + 150  # both edges moved
+    assert v.document().defaultFont().pointSizeF() == font_before
+    assert abs(v.document().textWidth() - v.viewport().width()) < 1
+    # the same width in the other open book, remembered for the next start
+    chars = w.rs["page_chars"]
+    assert chars > ReaderViewDefault() and t1.view.column_chars == chars
+    # double click on the edge: back to the usual width
+    QApplication.sendEvent(handle, QMouseEvent(QMouseEvent.Type.MouseButtonDblClick, QPointF(5, 5), QPointF(start),
+                                               Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                                               Qt.KeyboardModifier.NoModifier))
+    app.processEvents()
+    assert w.rs["page_chars"] == ReaderViewDefault() and t1.view.column_chars == ReaderViewDefault()
+    w.close()
+
+
+def ReaderViewDefault():
+    from fb2editor.reader import ReaderView
+
+    return ReaderView.DEFAULT_CHARS
