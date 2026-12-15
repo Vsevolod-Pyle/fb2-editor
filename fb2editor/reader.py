@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 from . import shell, theme
 from .editor import BookEditor
 from .fb2doc import block_kind, block_path, load_fb2, read_fb2_bytes
-from .library import MAX_BOOKS, NO_CATEGORY, SORTS, Library
+from .library import MAX_BOOKS, NO_CATEGORY, PRESET_CATEGORIES, SORTS, Library
 from .notes import NoteDialog, Notes, _short
 from .projects import ProjectStore
 
@@ -695,11 +695,21 @@ class HomeTab(QWidget):
         open_ids = self.win.open_ids()
         if self.group.isChecked():
             groups: dict[str, list[dict]] = {}
+            if not query:  # the preset categories are always shown, even while empty
+                for name in PRESET_CATEGORIES:
+                    groups[name] = []
             for b in books:
                 groups.setdefault(b.get("category") or NO_CATEGORY, []).append(b)
-            names = sorted(groups, key=lambda n: (n == NO_CATEGORY, n.casefold()))
+
+            def order(n):
+                if n in PRESET_CATEGORIES:
+                    return (0, PRESET_CATEGORIES.index(n), "")
+                return (2 if n == NO_CATEGORY else 1, 0, n.casefold())
+
+            names = sorted(groups, key=order)
             for name in names:
                 head = QTreeWidgetItem([f"{name}  ·  {len(groups[name])}"])
+                head.setData(0, Qt.ItemDataRole.UserRole + 1, name)
                 f = head.font(0)
                 f.setBold(True)
                 head.setFont(0, f)
@@ -777,10 +787,26 @@ class HomeTab(QWidget):
         m.addAction("Открыть", lambda: [self.win.open_book(i, find=self.text_query()) for i in ids])
         if len(ids) == 1:
             m.addAction("Открыть в редакторе", lambda: self.win.open_in_editor(ids[0]))
-        m.addAction("Категория…", lambda: self.set_category(ids))
+        current = {self.lib.get(i).get("category", "") for i in ids if self.lib.get(i)}
+        cat_menu = m.addMenu("Категория")
+        for name in self.lib.categories():
+            a = cat_menu.addAction(name, lambda n=name: self._assign(ids, n))
+            a.setCheckable(True)
+            a.setChecked(current == {name})
+            if name == PRESET_CATEGORIES[-1] and len(self.lib.categories()) > len(PRESET_CATEGORIES):
+                cat_menu.addSeparator()
+        cat_menu.addSeparator()
+        none = cat_menu.addAction(NO_CATEGORY, lambda: self._assign(ids, ""))
+        none.setCheckable(True)
+        none.setChecked(current == {""})
+        cat_menu.addAction("Другая…", lambda: self.set_category(ids))
         m.addSeparator()
         m.addAction("Убрать из библиотеки…", lambda: self.win.remove_books(ids))
         m.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _assign(self, ids: list[str], name: str):
+        self.lib.set_category(ids, name)
+        self.refresh()
 
     def set_category(self, ids: list[str]):
         cats = self.lib.categories()

@@ -56,7 +56,7 @@ def test_library_add_sort_search_limit():
     assert [b["id"] for b in lib.filter("автор1")] == [books[1]["id"]]
     assert lib.search_text("ёжик") == {books[1]["id"]: lib.search_text("ёжик")[books[1]["id"]]}
     lib.set_category([books[0]["id"], books[1]["id"]], "История")
-    assert lib.categories() == ["История"]
+    assert lib.categories() == libmod.PRESET_CATEGORIES + ["История"]
     # persisted
     assert Library(tmp).get(books[0]["id"])["category"] == "История"
     # at most MAX_BOOKS: the book opened longest ago goes away
@@ -151,7 +151,7 @@ def test_home_list_sort_group_and_text_search():
     w.library.set_category([w.library.books[0]["id"]], "Романы")
     home.group.setChecked(True)
     groups = [home.tree.topLevelItem(i).text(0) for i in range(home.tree.topLevelItemCount())]
-    assert groups[0].startswith("Романы") and groups[-1].startswith("Без категории")
+    assert groups[3].startswith("Романы") and groups[-1].startswith("Без категории")
     home.group.setChecked(False)
     home.sort.setCurrentIndex(home.sort.findData("title"))
     home.order.setChecked(False)
@@ -253,3 +253,29 @@ def ReaderViewDefault():
     from fb2editor.reader import ReaderView
 
     return ReaderView.DEFAULT_CHARS
+
+
+def test_preset_categories():
+    from fb2editor.library import PRESET_CATEGORIES
+
+    assert PRESET_CATEGORIES == ["Наши переводы", "Наши работы", "Рекомендуемая литература"]
+    tmp = tempfile.mkdtemp()
+    paths = _files(tmp, 3)
+    _store, w = _reader(tmp)
+    w.add_books(paths)
+    lib, home = w.library, w.home
+    assert lib.categories() == PRESET_CATEGORIES  # available before any book is in them
+    lib.set_category([lib.books[0]["id"]], "Своя")
+    home._assign([lib.books[1]["id"]], "Наши работы")
+    assert lib.categories() == PRESET_CATEGORIES + ["Своя"]
+    home.group.setChecked(True)
+    heads = [home.tree.topLevelItem(i).data(0, Qt_UserRole1()) for i in range(home.tree.topLevelItemCount())]
+    assert heads == PRESET_CATEGORIES + ["Своя", "Без категории"]
+    assert home.tree.topLevelItem(0).childCount() == 0 and home.tree.topLevelItem(1).childCount() == 1
+    w.close()
+
+
+def Qt_UserRole1():
+    from PySide6.QtCore import Qt
+
+    return Qt.ItemDataRole.UserRole + 1

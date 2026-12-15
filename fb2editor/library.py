@@ -23,6 +23,8 @@ from .projects import _atomic_write, app_data_dir
 
 MAX_BOOKS = 200
 NO_CATEGORY = "Без категории"
+# categories that always exist, in this order, even when no book is in them yet
+PRESET_CATEGORIES = ["Наши переводы", "Наши работы", "Рекомендуемая литература"]
 
 SORTS = {
     "opened": "Последнее открытие",
@@ -98,8 +100,9 @@ class Library:
         return os.path.join(self.dir, "text", f"{book['id']}.txt")
 
     def categories(self) -> list[str]:
-        return sorted({b.get("category") or NO_CATEGORY for b in self.books} - {NO_CATEGORY},
-                      key=str.casefold)
+        """The preset categories first, then the user's own ones alphabetically."""
+        own = {b.get("category") or NO_CATEGORY for b in self.books} - {NO_CATEGORY} - set(PRESET_CATEGORIES)
+        return PRESET_CATEGORIES + sorted(own, key=str.casefold)
 
     # ------------------------------------------------------------------ #
     def add(self, path: str, keep: set[str] | None = None) -> tuple[dict, bool, dict | None]:
