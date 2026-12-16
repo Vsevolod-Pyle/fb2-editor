@@ -635,3 +635,60 @@ def test_translation_readiness():
     assert data["readiness"]["ready"] is True and data["readiness"]["mode"] == "manual"
     dlg.close()
     w.close()
+
+
+def test_translation_sessions():
+    import json
+
+    from fb2editor import sessions
+
+    w, p = _window()
+    L = w.left.editor
+    w._set_active(L)
+    idx = w.sync.index(L)
+    L.setTextCursor(QTextCursor(L.document().findBlockByNumber(idx.content[9])))  # paragraph 10
+    assert w.current_paragraph("left") == 10
+
+    accept = lambda self: QDialog_Accepted()  # noqa: E731
+    orig_start, orig_end = sessions.StartDialog.exec, sessions.EndDialog.exec
+    sessions.StartDialog.exec = accept
+    sessions.EndDialog.exec = accept
+    try:
+        w.toggle_session()
+        run = sessions.active(p)
+        assert run and run["from"] == 10 and run["side"] == "left"
+        assert w.act["session"].iconText().startswith("■")
+        run["started"] -= 600  # ten minutes of work
+        L.setTextCursor(QTextCursor(L.document().findBlockByNumber(idx.content[24])))  # paragraph 25
+        w.toggle_session()
+    finally:
+        sessions.StartDialog.exec, sessions.EndDialog.exec = orig_start, orig_end
+    assert sessions.active(p) is None and w.act["session"].iconText() == "Сессия"
+    s = sessions.sessions(p)[-1]
+    total = len(idx.content)
+    assert (s["from"], s["to"], s["paragraphs"]) == (10, 25, 16)
+    assert 595 <= s["seconds"] <= 610
+    assert s["pct_paras"] == round(25 * 100 / total, 2)
+    assert s["session_pct_paras"] == round(16 * 100 / total, 2)
+    stats = w.paragraph_stats("left", 25, 10)
+    assert s["pct_text"] == stats["text"] and 0 < s["session_pct_text"] < s["pct_text"]
+    data = json.load(open(os.path.join(p.root, "project.json"), encoding="utf-8"))
+    assert data["sessions"][-1]["to"] == 25 and "active_session" not in data
+    w.show_sessions()
+    assert w._sessions_win.table.rowCount() == 1 and w._sessions_win.table.item(0, 3).text() == "10–25"
+    # a running session survives closing the program
+    sessions.start(p, "left", 30, w.paragraph_stats("left", 30))
+    pid = p.id
+    L.document().setModified(False)
+    w.close()
+    w2 = MainWindow(w.store)
+    w2.show()
+    w2.open_project(pid)
+    assert sessions.active(w2.project)["from"] == 30 and w2.act["session"].iconText().startswith("■")
+    w2.close()
+
+
+def QDialog_Accepted():
+    from PySide6.QtWidgets import QDialog
+
+    return QDialog.DialogCode.Accepted

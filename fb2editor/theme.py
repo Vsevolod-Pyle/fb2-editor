@@ -74,6 +74,7 @@ GLYPHS = {
     "library": ("\ue8f1", "▤"),
     "edit": ("\ue70f", "✎"),
     "ready": ("\ue73e", "✓"),
+    "timer": ("\ue916", "⏱"),
 }
 
 _icon_font: str | None = None

@@ -59,7 +59,7 @@ from .dialogs import FB2_FILTER, NewProjectDialog, SaveVersionDialog
 from .editor import STYLES, BookEditor
 from .fb2doc import block_kind, block_path, load_fb2, read_fb2_bytes, save_fb2
 from .projects import SIDES, Project, ProjectStore
-from . import readiness
+from . import readiness, sessions
 from .footnotes import FootnoteDialog, add_footnote
 from .notes import NoteDialog, Notes, NotesPanel
 from .spell import Speller
@@ -573,6 +573,10 @@ class MainWindow(QMainWindow):
         self.apply_view()
         theme.bus().themeChanged.connect(self._theme_changed)
 
+        self._session_timer = QTimer(self)
+        self._session_timer.setInterval(1000)
+        self._session_timer.timeout.connect(self.update_session_button)
+
         self._state_timer = QTimer(self)
         self._state_timer.setInterval(15000)
         self._state_timer.timeout.connect(self.save_state)
@@ -630,6 +634,8 @@ class MainWindow(QMainWindow):
         ed = lambda name, *args: (lambda *_: getattr(self.active, name)(*args))  # noqa: E731
         add("sidebar", "Проекты", self.toggle_sidebar, ["Ctrl+\\"], True, "Показать/скрыть список проектов")
         add("new", "Новый проект", self.new_project, ["Ctrl+N"])
+        add("session", "Сессия", self.toggle_session, ["Ctrl+Shift+T"],
+            tip="Сессия перевода: начать (таймер) или завершить и записать")
         add("readiness", "Готовность переводов", self.show_readiness, ["Ctrl+Shift+G"],
             tip="Готовность переводов: сколько вычитано и статус публикации")
         add("reader", "Читалка", lambda: shell.show("reader", self.store), ["Ctrl+R"],
@@ -794,6 +800,18 @@ class MainWindow(QMainWindow):
         t.addWidget(self._tool("theme"))
         t.addWidget(hline())
 
+        self.session_btn = QToolButton()
+        self.session_btn.setDefaultAction(self.act["session"])
+        self.session_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.session_btn.setIconSize(theme.ICON_SIZE)
+        self.session_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        session_menu = QMenu(self)
+        session_menu.addAction("Журнал сессий…", self.show_sessions)
+        self.session_btn.setMenu(session_menu)
+        self._tools.append(self.session_btn)
+        t.addWidget(self.session_btn)
+        t.addWidget(hline())
+
         self.save_btn = QToolButton()
         self.save_btn.setDefaultAction(self.act["save"])
         self.save_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -900,6 +918,9 @@ class MainWindow(QMainWindow):
                 lambda on: [b[k].setVisible(on) for k in ("theme", "numbers", "spell")],
                 lambda on: [b[k].setVisible(on) for k in ("find", "add_note", "undo", "redo")],
                 lambda on: [b[k].setVisible(on) for k in ("dash", "notes_panel", "two_books", "readiness")],
+                # the session timer is the last to lose its text
+                lambda on: self.session_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon if on
+                                                               else Qt.ToolButtonStyle.ToolButtonIconOnly),
             ]
             for step in steps:
                 step(True)
@@ -956,6 +977,7 @@ class MainWindow(QMainWindow):
         self.act["two_books"].setIcon(theme.pair_icon(col))
         self.act["reader"].setIcon(theme.glyph_icon("library", col))
         self.act["readiness"].setIcon(theme.glyph_icon("ready", col))
+        self.act["session"].setIcon(theme.glyph_icon("timer", col))
         self.act["add_note"].setIcon(theme.glyph_icon("note", col))
         self.act["dash"].setIcon(theme.text_icon("—", col, serif=False))
         self.act["footnote"].setIcon(theme.text_icon("[1]", col, serif=False, size=40))
@@ -1123,6 +1145,113 @@ class MainWindow(QMainWindow):
             self.pane(s).editor.gutter.update()
         if force:
             self.statusBar().showMessage(f"Абзацы связаны заново: {n} пар", 5000)
+
+    # ------------------------------------------------------------------ #
+    #  Translation sessions
+    # ------------------------------------------------------------------ #
+    def paragraph_count(self, side: str) -> int:
+        ed = self.pane(side).editor
+        return len(self.sync.index(ed).content) if ed.book is not None else 0
+
+    def current_paragraph(self, side: str) -> int:
+        """1-based paragraph number (as '¶ N' in the book header) where the work is now."""
+        ed = self.pane(side).editor
+        idx = self.sync.index(ed)
+        if ed.book is None or not idx.content:
+            return 1
+        k = bisect_right(idx.content, ed.textCursor().blockNumber())
+        if k <= 1 and ed.verticalScrollBar().value() > 0:  # the cursor was never moved: use the page top
+            k = self.sync.content_index_at(ed, idx, ed.verticalScrollBar().value() + 4) + 1
+        return max(1, k)
+
+    def paragraph_stats(self, side: str, number: int, from_number: int | None = None) -> dict:
+        """How much of the book is done when paragraph `number` is finished: by paragraphs and by text."""
+        ed = self.pane(side).editor
+        idx = self.sync.index(ed)
+        doc = ed.document()
+        total = max(1, len(idx.content))
+        chars = max(1, doc.characterCount() - 1)
+        k = min(max(1, number), total)
+        block = doc.findBlockByNumber(idx.content[k - 1]) if idx.content else doc.begin()
+        out = {"paras": round(k * 100 / total, 2),
+               "text": round(min(100.0, (block.position() + block.length() - 1) * 100 / chars), 2)}
+        f = min(max(1, from_number or number), total)
+        start = doc.findBlockByNumber(idx.content[f - 1]) if idx.content else doc.begin()
+        out["text_before_from"] = round(start.position() * 100 / chars, 2)
+        return out
+
+    def toggle_session(self):
+        p = self.project
+        if not p:
+            self.statusBar().showMessage("Откройте проект, чтобы начать сессию", 3000)
+            return
+        run = sessions.active(p)
+        if run is None:
+            available = [s for s in SIDES if self.pane(s).editor.book is not None and
+                         (not p.single or s == "left")]
+            if not available:
+                return
+            side = self.active.side if self.active.side in available else available[0]
+            dlg = sessions.StartDialog({s: p.label(s) for s in SIDES}, available, side,
+                                       {s: self.paragraph_count(s) for s in available},
+                                       {s: self.current_paragraph(s) for s in available}, self)
+            if dlg.exec() != sessions.StartDialog.DialogCode.Accepted:
+                return
+            side, number = dlg.values()
+            sessions.start(p, side, number, self.paragraph_stats(side, number))
+            self.statusBar().showMessage(f"Сессия начата с абзаца {number}. Таймер идёт.", 4000)
+        else:
+            side = run.get("side", "left")
+            if self.pane(side).editor.book is None:
+                QMessageBox.information(self, APP_NAME, "Книга, в которой начата сессия, сейчас не открыта.")
+                return
+            total = self.paragraph_count(side)
+            dlg = sessions.EndDialog(p.label(side), int(run["from"]), total, self.current_paragraph(side),
+                                     sessions.elapsed(run), self)
+            if dlg.exec() != sessions.EndDialog.DialogCode.Accepted:
+                return
+            if dlg.discard:
+                sessions.cancel(p)
+                self.statusBar().showMessage("Сессия отменена", 3000)
+            else:
+                number, note = dlg.values()
+                s = sessions.finish(p, number, self.paragraph_stats(side, number, int(run["from"])), total, note)
+                self.statusBar().showMessage(
+                    f"Сессия записана: {sessions.fmt_duration(s['seconds'])}, абзацев {s['paragraphs']}, "
+                    f"готово {sessions.pct(s['pct_paras'])} по абзацам и {sessions.pct(s['pct_text'])} по тексту",
+                    8000)
+            if getattr(self, "_sessions_win", None) is not None:
+                self._sessions_win.refresh()
+        self.update_session_button()
+
+    def update_session_button(self):
+        run = sessions.active(self.project)
+        was = self.act["session"].iconText()
+        if run:
+            t = sessions.fmt_duration(sessions.elapsed(run))
+            self.act["session"].setIconText(f"■ {t}")
+            self.act["session"].setToolTip(f"Идёт сессия: {t}, начата с абзаца {run['from']}. "
+                                           "Нажмите, чтобы завершить и записать  (Ctrl+Shift+T)")
+            if not self._session_timer.isActive():
+                self._session_timer.start()
+        else:
+            self.act["session"].setIconText("Сессия")
+            self.act["session"].setToolTip("Начать сессию перевода: таймер и учёт пройденных абзацев  (Ctrl+Shift+T)")
+            self._session_timer.stop()
+        if len(was) != len(self.act["session"].iconText()):
+            self._fit_toolbar()
+
+    def show_sessions(self):
+        if not self.project:
+            return
+        w = getattr(self, "_sessions_win", None)
+        if w is None:
+            w = self._sessions_win = sessions.SessionsWindow(self)
+        else:
+            w.refresh()
+        w.show()
+        w.raise_()
+        w.activateWindow()
 
     def show_readiness(self):
         self.save_state()
@@ -1452,6 +1581,7 @@ class MainWindow(QMainWindow):
             self.splitter.setSizes(sizes)
         self.apply_mode()
         self._ensure_binding()
+        self.update_session_button()
         QTimer.singleShot(30, self._restore_positions)
         self._update_title()
 
