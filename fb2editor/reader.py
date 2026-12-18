@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
     QToolButton,
@@ -45,7 +46,7 @@ from PySide6.QtWidgets import (
 from . import shell, theme
 from .editor import BookEditor
 from .fb2doc import block_kind, block_path, load_fb2, read_fb2_bytes
-from .library import MAX_BOOKS, NO_CATEGORY, PRESET_CATEGORIES, SORTS, Library
+from .library import MAX_BOOKS, MAX_RECENT, NO_CATEGORY, PRESET_CATEGORIES, SORTS, Library
 from .notes import NoteDialog, Notes, _short
 from .projects import ProjectStore
 
@@ -267,9 +268,29 @@ class BookTab(QWidget):
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.banner = QFrame()
+        self.banner.setObjectName("findBar")
+        info = QLabel("Книга открыта из проводника и лежит в «Недавних». Место чтения и заметки "
+                      "сохраняются; чтобы книга осталась насовсем, сохраните её в библиотеку.")
+        info.setWordWrap(True)
+        keep = QToolButton()
+        keep.setText("Сохранить в библиотеку")
+        keep.setObjectName("textButton")
+        keep.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        keep.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        keep.clicked.connect(lambda: win.keep_books([book["id"]]))
+        cats = QMenu(keep)
+        for name in win.library.categories():
+            cats.addAction(f"Сохранить в «{name}»", lambda n=name: win.keep_books([book["id"]], n))
+        keep.setMenu(cats)
+        self.banner.setLayout(_hbar(info, 12, keep, margins=(14, 6, 10, 6), spacing=6))
+        self.banner.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        lay.addWidget(self.banner)
+        self.banner.setVisible(bool(book.get("recent")))
         self.split = QSplitter(Qt.Orientation.Horizontal)
         self.split.setChildrenCollapsible(False)
-        lay.addWidget(self.split)
+        lay.addWidget(self.split, 1)
 
         self.side = QTabWidget()
         self.side.setObjectName("readerSide")
@@ -593,14 +614,21 @@ class HomeTab(QWidget):
         lay.setContentsMargins(16, 14, 16, 10)
         lay.setSpacing(10)
 
-        title = QLabel("Библиотека")
-        title.setStyleSheet("font-size: 15pt; font-weight: 700;")
+        self.mode_lib = QToolButton()
+        self.mode_recent = QToolButton()
+        for b in (self.mode_lib, self.mode_recent):
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.setStyleSheet("QToolButton { font-size: 13pt; font-weight: 700; padding: 4px 12px; }")
+        self.mode_recent.setToolTip("Книги, открытые из проводника. Нужные можно сохранить в библиотеку.")
+        self.mode_lib.setChecked(rs.get("mode", "library") != "recent")
+        self.mode_recent.setChecked(rs.get("mode", "library") == "recent")
         self.count = QLabel("")
         self.count.setObjectName("muted")
         add = QPushButton("Добавить книги…")
         add.setObjectName("primary")
         add.clicked.connect(win.add_books)
-        lay.addLayout(_hbar(title, 10, self.count, None, add))
+        lay.addLayout(_hbar(self.mode_lib, self.mode_recent, 10, self.count, None, add, spacing=2))
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("Поиск по названию, автору, категории…")
@@ -654,8 +682,16 @@ class HomeTab(QWidget):
         self.sort.currentIndexChanged.connect(self.refresh)
         self.order.toggled.connect(self.refresh)
         self.group.toggled.connect(self.refresh)
+        self.mode_lib.toggled.connect(lambda on: on and self.refresh())
+        self.mode_recent.toggled.connect(lambda on: on and self.refresh())
         self.matches: dict[str, int] = {}
         self.refresh()
+
+    def recent_mode(self) -> bool:
+        return self.mode_recent.isChecked()
+
+    def show_recent(self, on: bool):
+        (self.mode_recent if on else self.mode_lib).setChecked(True)
 
     def text_query(self) -> str:
         return self.search.text().strip() if self.in_text.isChecked() else ""
@@ -676,26 +712,31 @@ class HomeTab(QWidget):
         rs = self.win.rs
         rs["sort"], rs["descending"], rs["group"] = self.sort.currentData(), self.order.isChecked(), \
             self.group.isChecked()
+        recent = self.recent_mode()
+        rs["mode"] = "recent" if recent else "library"
+        pool = self.lib.recent() if recent else self.lib.saved()
+        self.mode_lib.setText(f"Библиотека · {len(self.lib.saved())}")
+        self.mode_recent.setText(f"Недавние · {len(self.lib.recent())}")
         self.order.setText("↓" if self.order.isChecked() else "↑")
         selected = {it.data(0, Qt.ItemDataRole.UserRole) for it in self.tree.selectedItems()}
         query = self.search.text().strip()
         if self.in_text.isChecked() and len(query) >= 2:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
-                self.matches = self.lib.search_text(query)
+                self.matches = self.lib.search_text(query, pool)
             finally:
                 QApplication.restoreOverrideCursor()
-            books = [b for b in self.lib.books if b["id"] in self.matches]
+            books = [b for b in pool if b["id"] in self.matches]
         else:
             self.matches = {}
-            books = self.lib.filter(query)
+            books = self.lib.filter(query, pool)
         books = self.lib.sorted_books(self.sort.currentData(), self.order.isChecked(), books)
         self.tree.clear()
         self.tree.setRootIsDecorated(self.group.isChecked())
         open_ids = self.win.open_ids()
         if self.group.isChecked():
             groups: dict[str, list[dict]] = {}
-            if not query:  # the preset categories are always shown, even while empty
+            if not query and not recent:  # the preset categories are always shown, even while empty
                 for name in PRESET_CATEGORIES:
                     groups[name] = []
             for b in books:
@@ -726,16 +767,21 @@ class HomeTab(QWidget):
         for it in self._all_items():
             if it.data(0, Qt.ItemDataRole.UserRole) in selected:
                 it.setSelected(True)
-        total = len(self.lib.books)
+        total = len(pool)
         shown = len(books)
         if self.win.current_tab() is None:
-            self.win.status.setText(f"{total} книг в библиотеке")
-        txt = f"{total} из {MAX_BOOKS} книг"
+            self.win.status.setText(f"{len(self.lib.saved())} книг в библиотеке, {len(self.lib.recent())} недавних")
+        txt = (f"{total} из {MAX_RECENT} · самые старые убираются сами" if recent
+               else f"{total} из {MAX_BOOKS} книг")
         if query:
             txt += f" · найдено: {shown}"
         self.count.setText(txt)
         has_books = total > 0
         self.tree.setVisible(has_books)
+        self.empty.setText(
+            "Здесь появляются книги, открытые из проводника\n(двойной щелчок по файлу .fb2 или «Открыть с помощью»).\n\n"
+            "Нужную книгу можно сохранить в библиотеку." if recent else
+            "В библиотеке пока нет книг.\n\nНажмите «Добавить книги…», Ctrl+O\nили перетащите файлы FB2 в это окно.")
         self.empty.setVisible(not has_books)
 
     def _item(self, b: dict, open_ids: set) -> QTreeWidgetItem:
@@ -787,6 +833,16 @@ class HomeTab(QWidget):
         m.addAction("Открыть", lambda: [self.win.open_book(i, find=self.text_query()) for i in ids])
         if len(ids) == 1:
             m.addAction("Открыть в редакторе", lambda: self.win.open_in_editor(ids[0]))
+        if self.recent_mode():
+            m.addSeparator()
+            m.addAction("Сохранить в библиотеку", lambda: self.win.keep_books(ids))
+            into = m.addMenu("Сохранить в категорию")
+            for name in self.lib.categories():
+                into.addAction(name, lambda n=name: self.win.keep_books(ids, n))
+            m.addSeparator()
+            m.addAction("Убрать из недавних…", lambda: self.win.remove_books(ids))
+            m.exec(self.tree.viewport().mapToGlobal(pos))
+            return
         current = {self.lib.get(i).get("category", "") for i in ids if self.lib.get(i)}
         cat_menu = m.addMenu("Категория")
         for name in self.lib.categories():
@@ -1139,11 +1195,45 @@ class ReaderWindow(QMainWindow):
         if last is not None and len(paths) == 1:
             self.open_book(last["id"])
 
+    def open_paths(self, paths: list[str]):
+        """Books opened from the file manager: into 'recent' (unless already in the library), shown at once."""
+        last, errors = None, []
+        for path in paths:
+            try:
+                book, _new, _gone = self.library.add(path, keep=self.open_ids(), recent=True)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{os.path.basename(path)}: {exc}")
+                continue
+            if book.get("source") != os.path.abspath(path):
+                book["source"] = os.path.abspath(path)
+            last = book
+            self.open_book(book["id"])
+        self.home.refresh()
+        if errors:
+            QMessageBox.warning(self, APP_TITLE, "Не удалось открыть:\n\n" + "\n".join(errors))
+        return last
+
+    def keep_books(self, ids: list[str], category: str | None = None):
+        """Save books from 'recent' into the library."""
+        removed = []
+        for bid in ids:
+            gone = self.library.keep_book(bid, category, keep=self.open_ids())
+            if gone:
+                removed.append(gone.get("title", ""))
+        for t in self.book_tabs():
+            t.banner.setVisible(bool(t.book.get("recent")))
+        self.home.refresh()
+        where = f" (категория «{category}»)" if category else ""
+        self.statusBar().showMessage(f"Сохранено в библиотеку{where}", 4000)
+        if removed:
+            QMessageBox.information(self, APP_TITLE, f"В библиотеке может быть не больше {MAX_BOOKS} книг. "
+                                    "Убраны давно не открывавшиеся:\n\n" + "\n".join(removed))
+
     def remove_books(self, ids: list[str]):
         names = [self.library.get(i).get("title", "") for i in ids if self.library.get(i)]
         if not names:
             return
-        if QMessageBox.question(self, APP_TITLE, "Убрать из библиотеки вместе с местом чтения и заметками?\n\n"
+        if QMessageBox.question(self, APP_TITLE, "Убрать эти книги вместе с местом чтения и заметками?\n\n"
                                 + "\n".join(names[:15]) + ("\n…" if len(names) > 15 else "")) \
                 != QMessageBox.StandardButton.Yes:
             return

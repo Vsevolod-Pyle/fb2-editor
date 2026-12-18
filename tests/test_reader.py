@@ -279,3 +279,63 @@ def Qt_UserRole1():
     from PySide6.QtCore import Qt
 
     return Qt.ItemDataRole.UserRole + 1
+
+
+def test_recent_books_from_file_manager():
+    tmp = tempfile.mkdtemp()
+    paths = _files(tmp, 3)
+    lib = Library(tmp)
+    r, new, _ = lib.add(paths[0], recent=True)
+    assert new and r["recent"] and lib.recent() == [r] and lib.saved() == []
+    # adding the same file to the library moves it there
+    b, new, _ = lib.add(paths[0])
+    assert not new and b["id"] == r["id"] and not b["recent"] and lib.saved() == [b]
+    # the recent list has its own limit, not counted in the library's 200
+    old = libmod.MAX_RECENT
+    libmod.MAX_RECENT = 1
+    try:
+        r1 = lib.add(paths[1], recent=True)[0]
+        r2, _new, gone = lib.add(paths[2], recent=True)
+        assert gone["id"] == r1["id"] and [x["id"] for x in lib.recent()] == [r2["id"]]
+    finally:
+        libmod.MAX_RECENT = old
+    lib.keep_book(r2["id"], "Наши работы")
+    assert not lib.get(r2["id"])["recent"] and lib.get(r2["id"])["category"] == "Наши работы"
+
+    # in the reader: opened from the file manager -> tab with a "save" banner, listed under "Недавние"
+    tmp2 = tempfile.mkdtemp()
+    p2 = _files(tmp2, 1)
+    _store, w = _reader(tmp2)
+    w.open_paths(p2)
+    tab = w.current_tab()
+    assert tab is not None and tab.book["recent"] and not tab.banner.isHidden()
+    w.home.show_recent(True)
+    assert w.home.tree.topLevelItemCount() == 1
+    w.home.show_recent(False)
+    assert w.home.tree.topLevelItemCount() == 0
+    w.keep_books([tab.book["id"]], "Наши переводы")
+    assert tab.banner.isHidden() and w.home.tree.topLevelItemCount() == 1
+    assert tab.book["category"] == "Наши переводы"
+    w.close()
+
+
+def test_second_start_hands_files_to_the_running_program():
+    from fb2editor import instance
+
+    tmp = tempfile.mkdtemp()
+    book = _files(tmp, 1)[0]
+    assert instance.book_paths([book, os.path.join(tmp, "nope.fb2"), "--flag"]) == [book]
+    name = f"fb2-test-{os.getpid()}"
+    assert not instance.send_to_running([book], name=name, timeout=100)  # nothing is running yet
+    got = []
+    listener = instance.Listener(name)
+    listener.received.connect(got.extend)
+    assert instance.send_to_running([book], name=name)
+    from PySide6.QtTest import QTest
+
+    for _ in range(40):
+        if got:
+            break
+        QTest.qWait(25)
+    assert got == [book]
+    listener.server.close()

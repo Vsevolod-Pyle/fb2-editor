@@ -22,6 +22,7 @@ from .fb2doc import read_fb2_bytes
 from .projects import _atomic_write, app_data_dir
 
 MAX_BOOKS = 200
+MAX_RECENT = 50  # books opened from the file manager wait here until saved to the library
 NO_CATEGORY = "Без категории"
 # categories that always exist, in this order, even when no book is in them yet
 PRESET_CATEGORIES = ["Наши переводы", "Наши работы", "Рекомендуемая литература"]
@@ -99,32 +100,65 @@ class Library:
     def text_file(self, book: dict) -> str:
         return os.path.join(self.dir, "text", f"{book['id']}.txt")
 
+    def saved(self) -> list[dict]:
+        return [b for b in self.books if not b.get("recent")]
+
+    def recent(self) -> list[dict]:
+        return [b for b in self.books if b.get("recent")]
+
+    def _make_room(self, recent: bool, keep: set[str]) -> dict | None:
+        """Drop the book opened longest ago when the library (or the recent list) is full."""
+        group = self.recent() if recent else self.saved()
+        limit = MAX_RECENT if recent else MAX_BOOKS
+        if len(group) < limit:
+            return None
+        candidates = [b for b in group if b["id"] not in keep] or group
+        gone = min(candidates, key=lambda b: b.get("opened") or b.get("added", 0))
+        self.remove(gone["id"], save=False)
+        return gone
+
+    def keep_book(self, bid: str, category: str | None = None, keep: set[str] | None = None) -> dict | None:
+        """Move a book from 'recent' into the library. Returns a book removed to make room, if any."""
+        book = self.get(bid)
+        if not book:
+            return None
+        removed = None
+        if book.get("recent"):
+            removed = self._make_room(False, (keep or set()) | {bid})
+            book["recent"] = False
+            book["added"] = time.time()
+        if category is not None:
+            book["category"] = category.strip()
+        self.save()
+        return removed
+
     def categories(self) -> list[str]:
         """The preset categories first, then the user's own ones alphabetically."""
         own = {b.get("category") or NO_CATEGORY for b in self.books} - {NO_CATEGORY} - set(PRESET_CATEGORIES)
         return PRESET_CATEGORIES + sorted(own, key=str.casefold)
 
     # ------------------------------------------------------------------ #
-    def add(self, path: str, keep: set[str] | None = None) -> tuple[dict, bool, dict | None]:
+    def add(self, path: str, keep: set[str] | None = None, recent: bool = False) -> tuple[dict, bool, dict | None]:
         """Add a book file. Returns (book, is_new, removed_book_or_None).
 
-        A file that is already in the library (same contents or same original
-        path) is not added twice.  When the library is full, the book that was
-        opened longest ago (and is not in ``keep``) is removed to make room.
+        ``recent=True`` puts the book into the 'recent' list (a book opened from
+        the file manager); otherwise it goes into the library.  A file that is
+        already known (same contents or same original path) is not added twice;
+        adding a recent book to the library moves it there.  When the library
+        (or the recent list) is full, the book opened longest ago that is not in
+        ``keep`` is removed to make room.
         """
         data = read_fb2_bytes(path)
         digest = hashlib.sha1(data).hexdigest()
         src = os.path.normcase(os.path.abspath(path))
         for b in self.books:
             if b.get("sha1") == digest or os.path.normcase(os.path.abspath(b.get("source", ""))) == src:
-                return b, False, None
+                removed = None
+                if not recent and b.get("recent"):
+                    removed = self.keep_book(b["id"], keep=keep)
+                return b, False, removed
         info = book_info(data)
-        removed = None
-        if len(self.books) >= MAX_BOOKS:
-            keep = keep or set()
-            candidates = [b for b in self.books if b["id"] not in keep] or self.books
-            removed = min(candidates, key=lambda b: b.get("opened") or b.get("added", 0))
-            self.remove(removed["id"], save=False)
+        removed = self._make_room(recent, keep or set())
         bid = uuid.uuid4().hex[:12]
         now = time.time()
         book = {
@@ -132,6 +166,7 @@ class Library:
             "author": info["author"], "lang": info["lang"], "genres": info["genres"],
             "category": "", "source": os.path.abspath(path), "sha1": digest, "size": len(data),
             "added": now, "opened": 0, "opens": 0, "percent": 0.0, "pos": None, "notes": [],
+            "recent": bool(recent),
         }
         _atomic_write(self.file_of(book), data)
         _atomic_write(self.text_file(book), info["text"].encode("utf-8"))
@@ -181,24 +216,25 @@ class Library:
             k = lambda b: (b.get("opened") or 0, b.get("added", 0))  # noqa: E731
         return sorted(books, key=k, reverse=descending)
 
-    def filter(self, query: str) -> list[dict]:
+    def filter(self, query: str, books=None) -> list[dict]:
+        books = self.books if books is None else books
         q = query.casefold().strip()
         if not q:
-            return list(self.books)
+            return list(books)
         out = []
-        for b in self.books:
+        for b in books:
             hay = " ".join(str(b.get(f) or "") for f in ("title", "author", "category", "lang")).casefold()
             if all(word in hay for word in q.split()):
                 out.append(b)
         return out
 
-    def search_text(self, query: str) -> dict[str, int]:
+    def search_text(self, query: str, books=None) -> dict[str, int]:
         """Book id -> number of occurrences of the query in the book's text."""
         q = query.casefold().strip()
         out: dict[str, int] = {}
         if len(q) < 2:
             return out
-        for b in self.books:
+        for b in (self.books if books is None else books):
             try:
                 with open(self.text_file(b), encoding="utf-8") as fh:
                     n = fh.read().casefold().count(q)

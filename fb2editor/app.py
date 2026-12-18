@@ -2065,6 +2065,20 @@ def _install_translations(app: QApplication):
         app.installTranslator(tr)
 
 
+def _open_from_outside(paths: list[str]):
+    """Another start of the program sent files (or just asked to come to the front)."""
+    if paths:
+        w = shell.show("reader")
+        w.open_paths(paths)
+        return
+    for kind in ("reader", "editor"):
+        w = shell.window(kind, create=False)
+        if w is not None and w.isVisible():
+            shell.show(kind)
+            return
+    shell.show("editor")
+
+
 def main():
     if sys.platform == "win32":
         try:
@@ -2075,15 +2089,27 @@ def main():
             pass
     from . import crashlog
 
+    from . import instance
+
     previous_crash = crashlog.install()
+    paths = instance.book_paths(sys.argv[1:])
     app = QApplication(sys.argv)
+    if instance.send_to_running(paths):
+        return 0  # the program is already open: it shows these books
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     font = QFont("Segoe UI Variable Text" if sys.platform == "win32" else app.font().family())
     font.setPointSizeF(10)
     app.setFont(font)
     _install_translations(app)
-    win = shell.start()
+    if paths:
+        win = shell.show("reader")
+        win.open_paths(paths)
+    else:
+        win = shell.start()
+    listener = instance.Listener(parent=app)
+    listener.received.connect(_open_from_outside)
+    instance.register_open_with()
     if previous_crash:
         QTimer.singleShot(800, lambda: QMessageBox.information(
             win, APP_NAME,
