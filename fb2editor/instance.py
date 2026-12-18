@@ -34,15 +34,23 @@ def book_paths(argv: list[str]) -> list[str]:
 
 
 def send_to_running(paths: list[str], name: str | None = None, timeout: int = 400) -> bool:
-    """Give the files to a running copy of the program. False if none is running."""
+    """Give the files to a running copy of the program. False if none is running.
+
+    The message ends with a newline, and the sender waits for the running
+    program to answer before disconnecting: on Windows a named pipe drops data
+    that was not read yet when the sender goes away.
+    """
     sock = QLocalSocket()
     sock.connectToServer(name or server_name())
     if not sock.waitForConnected(timeout):
         return False
-    sock.write(json.dumps({"open": paths}).encode("utf-8"))
+    sock.write(json.dumps({"open": paths}).encode("utf-8") + b"\n")
     sock.flush()
-    sock.waitForBytesWritten(2000)
+    sock.waitForBytesWritten(3000)
+    sock.waitForReadyRead(5000)  # the "ok" from the running program
     sock.disconnectFromServer()
+    if sock.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+        sock.waitForDisconnected(1000)
     return True
 
 
@@ -53,6 +61,7 @@ class Listener(QObject):
 
     def __init__(self, name: str | None = None, parent=None):
         super().__init__(parent)
+        self._buffers: dict[int, bytes] = {}
         self.server = QLocalServer(self)
         name = name or server_name()
         if not self.server.listen(name):
@@ -63,15 +72,27 @@ class Listener(QObject):
     def _connection(self):
         while self.server.hasPendingConnections():
             sock = self.server.nextPendingConnection()
+            self._buffers[id(sock)] = b""
             sock.readyRead.connect(lambda s=sock: self._read(s))
-            sock.disconnected.connect(sock.deleteLater)
+            sock.disconnected.connect(lambda s=sock: self._closed(s))
             if sock.bytesAvailable():
                 self._read(sock)
 
+    def _closed(self, sock):
+        self._buffers.pop(id(sock), None)
+        sock.deleteLater()
+
     def _read(self, sock):
-        data = bytes(sock.readAll().data())
+        buf = self._buffers.get(id(sock), b"") + bytes(sock.readAll().data())
+        if b"\n" not in buf:
+            self._buffers[id(sock)] = buf  # the message came in pieces: wait for the rest
+            return
+        line, _rest = buf.split(b"\n", 1)
+        self._buffers[id(sock)] = b""
+        sock.write(b"ok\n")
+        sock.flush()
         try:
-            paths = json.loads(data.decode("utf-8")).get("open", [])
+            paths = json.loads(line.decode("utf-8")).get("open", [])
         except (ValueError, AttributeError):
             return
         self.received.emit([p for p in paths if isinstance(p, str)])

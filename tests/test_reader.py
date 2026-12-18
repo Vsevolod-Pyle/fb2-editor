@@ -320,6 +320,10 @@ def test_recent_books_from_file_manager():
 
 
 def test_second_start_hands_files_to_the_running_program():
+    import subprocess
+
+    from PySide6.QtTest import QTest
+
     from fb2editor import instance
 
     tmp = tempfile.mkdtemp()
@@ -330,12 +334,17 @@ def test_second_start_hands_files_to_the_running_program():
     got = []
     listener = instance.Listener(name)
     listener.received.connect(got.extend)
-    assert instance.send_to_running([book], name=name)
-    from PySide6.QtTest import QTest
-
-    for _ in range(40):
-        if got:
+    # a second start of the program is a separate process
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = ("import sys; sys.path.insert(0, sys.argv[1]);"
+            "from PySide6.QtCore import QCoreApplication; app = QCoreApplication([]);"
+            "from fb2editor import instance;"
+            "sys.exit(0 if instance.send_to_running([sys.argv[3]], name=sys.argv[2], timeout=3000) else 3)")
+    proc = subprocess.Popen([sys.executable, "-c", code, root, name, book])
+    for _ in range(400):
+        if got and proc.poll() is not None:
             break
         QTest.qWait(25)
     assert got == [book]
+    assert proc.wait(timeout=10) == 0
     listener.server.close()
